@@ -3,20 +3,29 @@ name: Forecast on new AI tournament questions
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
+    # Every 10 min, off the top of the hour. Questions stay open for 3 hours, and GitHub can start
+    # scheduled runs late or drop them under load, so runs are frequent. A run with nothing open
+    # ends in about a minute.
+    - cron: "3,13,23,33,43,53 * * * *"
 
-# Add concurrency group to prevent parallel runs
+# One run at a time: a second run waits instead of forecasting the same questions twice.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+# Needed to commit the usage log back to the repository.
+permissions:
+  contents: write
 
-# Daily job to run the simple forecast bot
 jobs:
   forecast_job:
-    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
-    steps: # sets up the steps that will be run in order
-      # setup repository with all necessary dependencies - keep as is
+    # Safety switch. Forecasts on scored questions cannot be taken back, so nothing runs
+    # until the repository variable BOT_LIVE is set to true
+    # (Settings -> Secrets and variables -> Actions -> Variables).
+    if: vars.BOT_LIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
       - name: Check out repository
         uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,15 +40,29 @@ jobs:
       - name: Run bot
         run: |
           uv run python main.py
-        # this reads the environment variables from the github repository.
-        # Store under Settings --> Secrets and variables --> Actions
         env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
-          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # Secrets: Settings -> Secrets and variables -> Actions -> Secrets
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
-          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
-          KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}
+          # Optional settings: same page, Variables tab. Defaults are in main.py.
+          BOT_MODEL: ${{ vars.BOT_MODEL }}
+          BOT_EFFORT: ${{ vars.BOT_EFFORT }}
+          BOT_RUNS: ${{ vars.BOT_RUNS }}
+          BOT_RUNS_MINIBENCH: ${{ vars.BOT_RUNS_MINIBENCH }}
+          BOT_TOURNAMENTS: ${{ vars.BOT_TOURNAMENTS }}
+          BOT_CYCLE_BUDGET_USD: ${{ vars.BOT_CYCLE_BUDGET_USD }}
+          BOT_CYCLE_DAY: ${{ vars.BOT_CYCLE_DAY }}
+          BOT_MAX_CONCURRENT: ${{ vars.BOT_MAX_CONCURRENT }}
+      - name: Save the usage log
+        # Runs even if the bot step failed: calls made before the failure were billed.
+        # The commit also counts as repository activity, which keeps scheduled runs enabled
+        # (GitHub disables schedules in public repositories after 60 days without activity).
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add logs 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git commit -m "Usage log"
+          git pull --rebase
+          git push

@@ -39,7 +39,7 @@ For each open question the bot makes several independent runs and submits their 
 | `metaculus.com` is blocked in both web tools | The bot should form its own view. Bot makers report that the API does not show bots the community prediction, and question texts often link to pages on the site |
 | A run whose turn was cut off, or that wrote no answer after its last tool call, fails instead of being parsed | A number read from unfinished research notes would be submitted, and a forecast cannot be taken back. A skipped question scores zero |
 | Web fetch bypasses the cache (`use_cache: false`) | Resolution sources change daily and a cached copy can lag the live page |
-| Spending is logged and paced over the billing cycle ([`spend.py`](spend.py)) | The API credits renew monthly; running out mid-cycle means missed questions |
+| Spending is logged and held to a monthly budget ([`spend.py`](spend.py)): scheduled runs stop once the budget is spent, also part-way through a run | The API use is paid with real money. A spend limit on the API workspace is the outer guard; the bot's own budget sits a little below it |
 
 ## Settings
 
@@ -54,7 +54,7 @@ Optional variables (same page, Variables tab; defaults in `main.py`):
 | `BOT_EFFORT` | `high` | Reasoning effort |
 | `BOT_RUNS` / `BOT_RUNS_MINIBENCH` | `3` / `1` | Runs per question |
 | `BOT_TOURNAMENTS` | `seasonal,minibench` | Which scored series to answer |
-| `BOT_CYCLE_BUDGET_USD` / `BOT_CYCLE_DAY` | `180` / `1` | Spending pace per billing cycle and the day it renews |
+| `BOT_CYCLE_BUDGET_USD` / `BOT_CYCLE_DAY` | `95` / `1` | Monthly budget in USD (scheduled runs stop when it is spent) and the day of the month it renews, in UTC |
 | `BOT_MAX_CONCURRENT` | `3` | Claude requests in flight at once (API rate limits) |
 
 ## Workflows

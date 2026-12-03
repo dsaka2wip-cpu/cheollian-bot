@@ -374,4 +374,19 @@ if __name__ == "__main__":
     real = inspect.signature(anthropic.AsyncAnthropic(api_key="not-a-key").beta.messages.stream).parameters
     assert set(fake.calls[1]) <= set(real), set(fake.calls[1]) - set(real)
 
-    print("self-check passed: 8 groups")
+    # 9) under a spending limit, the call that crosses it still returns its paid-for answer and
+    #    the next call is refused before it spends anything
+    pricey = message([block("text", "Probability: 5%")], "end_turn", 100_000, 5_000, 8)  # $0.58
+    capped_client = FakeClient([pricey, pricey])
+    capped = ClaudeAgentLlm(client=capped_client, allowed_tries=1)
+    with MonetaryCostManager(0.50):
+        assert asyncio.run(capped.invoke("q")) == "Probability: 5%"
+        try:
+            asyncio.run(capped.invoke("q"))
+        except Exception as error:
+            assert "hard limit" in str(error).lower(), error
+        else:
+            raise AssertionError("expected the spending limit to refuse the second call")
+    assert len(capped_client.calls) == 1
+
+    print("self-check passed: 9 groups")

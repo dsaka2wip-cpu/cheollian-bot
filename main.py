@@ -24,6 +24,7 @@ from forecasting_tools import (
     GeneralLlm,
     MetaculusClient,
     MetaculusQuestion,
+    MonetaryCostManager,
     MultipleChoiceQuestion,
     NumericDistribution,
     NumericQuestion,
@@ -691,11 +692,12 @@ if __name__ == "__main__":
     effort = setting("BOT_EFFORT", "high")
     full_runs = int(setting("BOT_RUNS", "3"))
     minibench_runs = int(setting("BOT_RUNS_MINIBENCH", "1"))
-    cycle_budget = float(setting("BOT_CYCLE_BUDGET_USD", "180"))
+    cycle_budget = float(setting("BOT_CYCLE_BUDGET_USD", "95"))
     cycle_day = int(setting("BOT_CYCLE_DAY", "1"))
     max_concurrent = int(setting("BOT_MAX_CONCURRENT", "3"))
 
-    # Pace spending so the credits last the whole billing cycle (see spend.py).
+    # The bot pays for its API use with real money, so it keeps to a monthly budget (see spend.py).
+    # The budget is a little below the spend limit set on the API workspace, which is the outer guard.
     now = datetime.now(timezone.utc)
     cycle_start = spend.cycle_start(now, cycle_day)
     spent = spend.spent_since(cycle_start)
@@ -704,6 +706,13 @@ if __name__ == "__main__":
         f"Spent ${spent:.2f} of ${cycle_budget:.0f} since {cycle_start:%Y-%m-%d}: "
         f"{runs} forecaster run(s) per question"
     )
+    if run_mode == "tournament" and runs == 0:
+        logger.info("This month's budget is used up. Nothing is forecast until it renews.")
+        raise SystemExit(0)
+    runs = max(runs, 1)  # manual modes (test, cup) still run; the workspace limit still applies
+    # Scheduled runs also stop part-way once they have spent what was left of the budget.
+    # 0 means no limit to MonetaryCostManager, which is what the manual modes get.
+    run_limit = cycle_budget - spent if run_mode == "tournament" else 0
 
     small_model = GeneralLlm(model="anthropic/claude-haiku-5-5")
     template_bot = ClaudeAgentBot(
@@ -739,6 +748,8 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     forecast_reports = []
+    cost_guard = MonetaryCostManager(run_limit)
+    cost_guard.__enter__()
     try:
         if run_mode == "tournament":
             # BOT_TOURNAMENTS picks which of the two scored series to answer.
@@ -779,6 +790,7 @@ if __name__ == "__main__":
                 )
             )
     finally:
+        cost_guard.__exit__(None, None, None)
         # Written even when a run fails part-way: the calls made so far were billed.
         spend.append(USAGE_LOG, now, run_mode)
 

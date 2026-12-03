@@ -41,11 +41,14 @@ def spent_since(start: datetime, log_dir: Path = LOG_DIR) -> float:
 
 
 def runs_allowed(full_runs: int, budget: float, spent: float, now: datetime, start: datetime) -> int:
-    """Full runs while spending is on pace for the cycle; one run per question when ahead of pace.
+    """No runs once the cycle's budget is spent. Before that: full runs while spending is on
+    pace for the cycle, one run per question when ahead of pace.
 
     On pace means: spent <= budget x (share of the cycle elapsed) + 15% of the budget as slack.
     Questions arrive in bursts, so some slack avoids throttling on a busy first week.
     """
+    if spent >= budget:
+        return 0
     cycle_days = 30
     elapsed_share = min(1.0, max(0.0, (now - start).total_seconds() / (cycle_days * 86400)))
     on_pace = budget * elapsed_share + 0.15 * budget
@@ -88,4 +91,7 @@ if __name__ == "__main__":
     assert runs_allowed(3, 180, 44.0, now, start) == 3
     assert runs_allowed(3, 180, 46.0, now, start) == 1
     assert runs_allowed(3, 180, 170.0, datetime(2026, 12, 29, tzinfo=utc), start) == 3
-    print("self-check passed: cycle start, ledger sum, pacing")
+    # the budget is a ceiling: nothing runs once it is spent, even late in the cycle
+    assert runs_allowed(3, 95, 95.0, datetime(2026, 12, 29, tzinfo=utc), start) == 0
+    assert runs_allowed(1, 95, 94.9, datetime(2026, 12, 29, tzinfo=utc), start) == 1
+    print("self-check passed: cycle start, ledger sum, pacing, budget ceiling")

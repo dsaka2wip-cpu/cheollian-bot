@@ -37,6 +37,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BOT_MODEL: ${{ vars.BOT_MODEL }}
           BOT_EFFORT: ${{ vars.BOT_EFFORT }}
+          BOT_MAX_CONCURRENT: ${{ vars.BOT_MAX_CONCURRENT }}
           BOT_RUNS: "1"
       - name: Save the usage log
         if: always()

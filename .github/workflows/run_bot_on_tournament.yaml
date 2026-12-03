@@ -5,9 +5,11 @@ on:
   schedule:
     # Every 10 min, off the top of the hour. Questions stay open for 3 hours, and GitHub can start
     # scheduled runs late or drop them under load, so runs are frequent. A run with nothing open
-    # ends in about a minute. The minutes sit about four minutes after the backup wake-up call
+    # ends in about a minute. The minutes sit about three minutes after the backup wake-up call
     # (an outside scheduler that starts this workflow near :x4), so the two rarely overlap.
-    - cron: "8,18,28,38,48,58 * * * *"
+    # On a fork, scheduled runs start only after Actions are enabled on the fork and this
+    # workflow is enabled again; a commit that changes the cron then registers the schedule.
+    - cron: "7,17,27,37,47,57 * * * *"
 
 # One run at a time: a second run waits instead of forecasting the same questions twice.
 concurrency:

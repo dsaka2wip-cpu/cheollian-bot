@@ -29,12 +29,15 @@ def cycle_start(now: datetime, cycle_day: int) -> datetime:
 
 
 def spent_since(start: datetime, log_dir: Path = LOG_DIR) -> float:
+    """Spending that counts against the budget: everything except manual test runs."""
     total = 0.0
     for path in sorted(log_dir.glob("usage-*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             entry = json.loads(line)
+            if entry.get("mode") == "test_questions":
+                continue
             if datetime.fromisoformat(entry["ts"]) >= start:
                 total += entry["cost_usd"]
     return total
@@ -84,6 +87,8 @@ if __name__ == "__main__":
         assert spent_since(datetime(2026, 11, 1, tzinfo=utc), d) == 4.0
         append([], datetime(2026, 12, 2, 9, tzinfo=utc), "tournament", d)
         assert len(list(d.glob("*.jsonl"))) == 2
+        append([{"cost_usd": 3.0}], datetime(2026, 12, 3, 9, tzinfo=utc), "test_questions", d)
+        assert spent_since(start, d) == 2.5  # test runs are logged but not counted
 
     # pacing: day 3 of the cycle with a 180 budget allows 18 + 27 = 45
     now = datetime(2026, 12, 4, tzinfo=utc)

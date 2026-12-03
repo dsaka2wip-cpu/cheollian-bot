@@ -16,11 +16,11 @@ from typing import Any
 
 os.environ.setdefault("METACULUS_TOKEN", "offline-check")
 
-from forecasting_tools import BinaryQuestion, GeneralLlm, NumericQuestion
+from forecasting_tools import BinaryQuestion, GeneralLlm, NumericDistribution, NumericQuestion, Percentile
 from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
 
 from claude_agent_llm import ClaudeAgentLlm
-from main import ClaudeAgentBot
+from main import ClaudeAgentBot, pull_in_far_tails
 
 PERCENTILES = [1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 99]
 NUMERIC_VALUES = [88, 92, 95, 98, 100, 102, 104, 106, 108, 111, 115, 119, 126]
@@ -123,6 +123,33 @@ async def main() -> None:
                    "A units mistake is the most expensive error", "The outcome can not be lower than 50.0"):
         assert needle in prompt, f"missing in numeric prompt: {needle}"
 
+    # A long tail must not void the forecast. This is the answer that failed in the first test run
+    # (a discrete question, range 0.095 to 0.805, both ends open): the 99th percentile sat more
+    # than twice the range above the upper bound and forecasting-tools rejected everything.
+    long_tail = [0.05, 0.1, 0.15, 0.22, 0.29, 0.35, 0.41, 0.48, 0.57, 0.7, 0.95, 1.3, 3.5]
+    declared = [Percentile(percentile=p / 100, value=v) for p, v in zip(PERCENTILES, long_tail)]
+    box = dict(open_upper_bound=True, open_lower_bound=True, upper_bound=0.805, lower_bound=0.095,
+               zero_point=None, cdf_size=72)
+    try:
+        NumericDistribution(declared_percentiles=declared, **box)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("the library accepted the tail, so pull_in_far_tails is no longer needed")
+    pulled = pull_in_far_tails(declared, 0.095, 0.805)
+    assert [p.value for p in pulled[:12]] == long_tail[:12], "values within reach must not change"
+    assert pulled[12].value < 0.805 + 2 * 0.71 and pulled[12].value > pulled[11].value
+    heights = [point.percentile for point in NumericDistribution(declared_percentiles=pulled, **box).get_cdf()]
+    assert len(heights) == 72 and all(b >= a for a, b in zip(heights, heights[1:]))
+    # ... and a forecast that is off-scale as a whole (a units mistake) is still rejected
+    off_scale = pull_in_far_tails([Percentile(percentile=p.percentile, value=p.value * 100) for p in declared], 0.095, 0.805)
+    try:
+        NumericDistribution(declared_percentiles=off_scale, **box)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a units mistake must still fail")
+
     # Nothing secret reaches the comment: the bot's settings are posted with each forecast and
     # those comments become public later.
     secret = "sk-ant-LEAKCHECK-0000"
@@ -140,7 +167,7 @@ async def main() -> None:
     assert "LEAKCHECK" not in shown, "a secret would be posted in the comment"
     assert "claude-opus-5-5" in shown and "effort" in shown
 
-    print("offline check passed: binary clip, prompts, 13-percentile numeric distribution, no secrets in comment settings")
+    print("offline check passed: binary clip, prompts, 13-percentile numeric distribution, long tail, no secrets in comment settings")
 
 
 if __name__ == "__main__":

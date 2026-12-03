@@ -69,6 +69,29 @@ RESEARCH_STEPS = clean_indents(
 )
 
 
+def pull_in_far_tails(percentiles: list[Percentile], lower: float, upper: float) -> list[Percentile]:
+    """Keep a long tail from voiding the whole forecast.
+
+    forecasting-tools rejects a forecast when any percentile lies more than twice the question's
+    range outside its bounds. On an open-ended question a tail can honestly reach further, and
+    everything beyond a bound is scored as one bucket anyway, so such values are pulled back to
+    just inside that limit, in order. A forecast that is off-scale as a whole (a units mistake)
+    still fails the library's other check, which wants some percentile near the range.
+    """
+    span = upper - lower
+    low, high = lower - 1.9 * span, upper + 1.9 * span
+    step = span * 1e-6
+    pulled = []
+    for p in percentiles:
+        value = p.value
+        if value > high:
+            value = high + p.percentile * step
+        elif value < low:
+            value = low - (1 - p.percentile) * step
+        pulled.append(Percentile(percentile=p.percentile, value=value))
+    return pulled
+
+
 class ClaudeAgentBot(ForecastBot):
     """
     A fork of the Fall 2026 FutureEval template bot (Metaculus/metac-bot-template).
@@ -402,6 +425,9 @@ class ClaudeAgentBot(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
+        percentile_list = pull_in_far_tails(
+            percentile_list, question.lower_bound, question.upper_bound
+        )
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
@@ -502,6 +528,11 @@ class ClaudeAgentBot(ForecastBot):
             )
             for percentile in date_percentile_list
         ]
+        percentile_list = pull_in_far_tails(
+            percentile_list,
+            question.lower_bound.timestamp(),
+            question.upper_bound.timestamp(),
+        )
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."

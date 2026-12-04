@@ -1,0 +1,27 @@
+name: Scheduled wake-up for tournament forecasts
+
+on:
+  schedule:
+    # The schedule in run_bot_on_tournament.yaml came with the fork and has not fired once
+    # (2026-12-03 15:51 to 2026-12-04 09:4x KST, about 18 hours, no banner, workflow active).
+    # This file is new in this repository. Every 30 minutes it starts that workflow, whose
+    # concurrency group lets only one forecast run at a time and whose bot skips questions it
+    # has already forecast, so an overlap with the PC wake-up only adds a short empty run.
+    - cron: "2,32 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    # Same safety switch as the forecast workflow.
+    if: vars.BOT_LIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the forecast workflow
+        # workflow_dispatch is one of the two events the GITHUB_TOKEN may trigger.
+        run: gh workflow run run_bot_on_tournament.yaml -R "$GITHUB_REPOSITORY" --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}

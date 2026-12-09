@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -42,6 +43,7 @@ from forecasting_tools import (
     clean_indents,
     structure_output,
 )
+from forecasting_tools.data_models.multiple_choice_report import PredictedOption
 
 import spend
 from claude_agent_llm import USAGE_LOG, ClaudeAgentLlm
@@ -90,6 +92,64 @@ def pull_in_far_tails(percentiles: list[Percentile], lower: float, upper: float)
             value = low - (1 - p.percentile) * step
         pulled.append(Percentile(percentile=p.percentile, value=value))
     return pulled
+
+
+def parse_final_option_lines(text: str, options: list[str]) -> list[PredictedOption] | None:
+    """Read the closing 'Option: probability' block by rule, without the parser LLM.
+
+    On 2026-12-09 the parser LLM once labelled a forecast's options 'Other', which failed a whole
+    multiple choice question, and once read the same text two ways, which dropped one of three
+    runs. The forecaster ends with one line per option, so those lines are read here, and
+    anything unclear returns None so the caller falls back to the parser LLM:
+    - the last non-blank lines must be exactly one line per option, each 'option: number' with
+      nothing but one plain number and an optional '%' after the colon;
+    - no other line among the last 60 may read as an option line, and no two may look like list
+      items, an option name or label first and then a single percent or decimal (an odds list, or
+      the answer in another format); prose such as 'Anthropic 47%, Google 45%' does not count;
+    - percent or fraction is decided for the whole block, every value must be 0-1, and the sum
+      must be within the library's 0.99-1.01.
+    The prompt shows the format as 'Option_A: Probability_A' over the options "in this order", and
+    the forecaster writes those labels literally (all six runs on question 46827), so a label is a
+    position: Option_A is the first option (Option_1 also works). Labels are not read as positions
+    when an option's own name is a bare letter or number or looks like such a label.
+    """
+    wanted = {o.strip().casefold(): o for o in options}
+    if len(wanted) != len(options):
+        return None  # two options differ only in case or spaces: names cannot tell them apart
+    label = r"option[_\s]+(?:[a-z]|\d{1,3})"
+    positional = not any(re.fullmatch(rf"[a-z]|\d+|{label}", k) for k in wanted)
+    names = "|".join(map(re.escape, wanted))
+    listed = re.compile(rf"\W*(?:\d+[.)]\s*)?(?:{names}|{label})(?!\w)")
+    number = re.compile(r"\d+(?:\.\d+)?\s*%|(?<![\w.])0?\.\d+")
+    lines = [line for line in text.strip().splitlines()[-60:] if line.strip()]
+
+    def read(line: str) -> tuple[str, float | None, bool] | None:
+        name, sep, value = line.rpartition(":")
+        key = name.strip().strip("*`'\"").lstrip("-*•> ").strip().strip("*`'\"").strip().casefold()
+        if key not in wanted and positional:
+            pos = re.fullmatch(r"option[_\s]+([a-z]|\d{1,3})", key)
+            if pos:
+                tag = pos.group(1)
+                idx = ord(tag) - ord("a") if tag.isalpha() else int(tag) - 1
+                if 0 <= idx < len(options):
+                    key = options[idx].strip().casefold()
+        if not sep or key not in wanted:
+            return None
+        m = re.fullmatch(r"\s*[*_`]*\s*(\d+(?:\.\d+)?)\s*(%?)\s*[*_`]*\s*", value)
+        return (key, float(m.group(1)) if m else None, bool(m and m.group(2)))
+
+    tail, rest = [read(line) for line in lines[-len(wanted):]], lines[:-len(wanted)]
+    if any(r is None or r[1] is None for r in tail) or sorted(r[0] for r in tail) != sorted(wanted):
+        return None
+    list_items = [line for line in map(str.casefold, rest) if listed.match(line) and len(number.findall(line)) == 1]
+    if any(read(line) for line in rest) or len(list_items) >= 2:
+        return None
+    percent = any(r[2] or r[1] > 1 for r in tail)
+    probs = {key: value / 100 if percent else value for key, value, _ in tail}
+    ordered = [probs[k] for k in wanted]  # question order, as the library sums them
+    if any(not 0 <= v <= 1 for v in ordered) or not 0.99 <= sum(ordered) <= 1.01:
+        return None
+    return [PredictedOption(option_name=o, probability=v) for o, v in zip(options, ordered)]
 
 
 class ClaudeAgentBot(ForecastBot):
@@ -313,13 +373,24 @@ class ClaudeAgentBot(ForecastBot):
         )
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        predicted_option_list: PredictedOptionList = await structure_output(
-            text_to_structure=reasoning,
-            output_type=PredictedOptionList,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
+        parsed = parse_final_option_lines(reasoning, question.options)
+        try:
+            predicted_option_list = PredictedOptionList(predicted_options=parsed) if parsed else None
+        except ValueError:  # the library's own sum or normalisation checks: let the parser LLM read it
+            predicted_option_list = None
+        if predicted_option_list is None:
+            predicted_option_list = await structure_output(
+                text_to_structure=reasoning,
+                output_type=PredictedOptionList,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
+            # A mislabelled run (e.g. options read as 'Other') would fail the aggregation of the
+            # whole question; failing only this run lets the other runs still be submitted.
+            got = sorted(o.option_name for o in predicted_option_list.predicted_options)
+            if got != sorted(question.options):
+                raise ValueError(f"parser returned options {got}, not the question's options")
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."

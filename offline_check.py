@@ -20,7 +20,7 @@ from forecasting_tools import BinaryQuestion, GeneralLlm, NumericDistribution, N
 from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
 
 from claude_agent_llm import ClaudeAgentLlm
-from main import ClaudeAgentBot, pull_in_far_tails
+from main import ClaudeAgentBot, parse_final_option_lines, pull_in_far_tails
 
 PERCENTILES = [1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 99]
 NUMERIC_VALUES = [88, 92, 95, 98, 100, 102, 104, 106, 108, 111, 115, 119, 126]
@@ -167,7 +167,61 @@ async def main() -> None:
     assert "LEAKCHECK" not in shown, "a secret would be posted in the comment"
     assert "claude-opus-5-5" in shown and "effort" in shown
 
-    print("offline check passed: binary clip, prompts, 13-percentile numeric distribution, long tail, no secrets in comment settings")
+    # Multiple choice: the closing block is read by rule; anything unclear goes back to the parser LLM
+    # (2026-12-09: the parser LLM labelled one run's options 'Other' and failed a whole question).
+    opts = ["Anthropic", "Google", "OpenAI", "Other"]
+    two = ["Anthropic", "Google"]
+    P = parse_final_option_lines
+    got = P("Reasoning, with a colon: here.\nGoogle: 45%\n**Anthropic**: 47%\n- OpenAI: 5%\nOther: 3%\n", opts)
+    assert got is not None and [o.option_name for o in got] == opts, "read in the question's order"
+    assert abs(got[0].probability - 0.47) < 1e-9 and abs(sum(o.probability for o in got) - 1) < 1e-9
+    assert P("Anthropic: 0.5\nGoogle: 0.5\nOpenAI: 0\nOther: 0", opts) is not None  # fractions, zeros
+    prose = ("I put Anthropic at 47% and Google at 45%.\n**Anthropic 47%, Google 45%**.\n"
+             "Polymarket has \"Google\" at 55%, followed by \"Anthropic\" at 40%\n"
+             "Anthropic vs Google is close to a coin flip, with Anthropic slightly ahead (47% vs 45%).\n\n")
+    assert P(prose + "Option_A: 0.47\nOption_B: 0.45\nOption_C: 0.05\nOption_D: 0.03", opts), "prose is not a list"
+    # The forecaster writes the prompt's 'Option_A' labels literally: positions in the question's order
+    pos = P("Text.\n\nOption_A: 0.47\n**Option_B:** 0.45\n\nOption_C: 0.05\nOption_D: 0.03\n", opts)
+    assert pos is not None and [(o.option_name, o.probability) for o in pos][1] == ("Google", 0.45)
+    assert P("Option_1: 47%\nOption_2: 45%\nOption_3: 5%\nOption_4: 3%", opts) is not None
+    many = [f"Choice {i}" for i in range(20)]  # 'Options: 18' is a header, not Option_S
+    wide = P("Options: 18\n" + "\n".join(f"Option_{chr(65 + i)}: 0.05" for i in range(20)), many)
+    assert wide is not None and wide[18].probability == 0.05
+    # Unclear -> None (the parser LLM decides, as before)
+    assert P("Anthropic: 50%\nGoogle: 50%", opts) is None  # options missing
+    assert P("Anthropic: 40%\nAnthropic: 50%\nGoogle: 5%\nOpenAI: 3%\nOther: 2%", opts) is None  # repeated
+    assert P("Anthropic: 60%\nGoogle: 45%\nOpenAI: 5%\nOther: 3%", opts) is None  # sum 1.13
+    assert P("Option_A: 0.5\nOption_B: 0.2\nOption_C: 0.2\nOption_E: 0.1", opts) is None  # no 5th option
+    assert P("Anthropic: 47%\nGoogle: 45%\nOpenAI: 5%\nOther: 3%\nThat is my final answer.", opts) is None  # text after
+    odds = "Market odds:\nAnthropic: 40%\nGoogle: 35%\nOpenAI: 20%\nOther: 5%\n\n"
+    for last in ("1. Anthropic - 47%\n2. Google - 45%\n3. OpenAI - 5%\n4. Other - 3%",
+                 "Option_A (Anthropic): 47%\nOption_B (Google): 45%\nOption_C (OpenAI): 5%\nOption_D (Other): 3%",
+                 "| Anthropic | 47% |\n| Google | 45% |\n| OpenAI | 5% |\n| Other | 3% |",
+                 "Option_A: 47%\nOption_B: 45%\nOption_C: 5%\nOption_D: 3%"):
+        assert P(odds + last, opts) is None, "an earlier odds list must not be read as the answer"
+    assert P("Option_A: 0.47\nOption_B: 0.45\nOption_C: 0.05\nOption_D: 0.03\nCommunity:\nAnthropic: 30%\n"
+             "Google: 50%\nOpenAI: 15%\nOther: 5%", opts) is None  # a second list after the answer
+    assert P("Option_A (Anthropic): 80%\nOption_B (Google): 20%\nMarket:\nAnthropic: 30%\nGoogle: 70%", two) is None
+    assert P("| Anthropic | 80% |\n| Google | 20% |\nMarket:\nAnthropic: 30%\nGoogle: 70%", two) is None
+    for bad in ("Anthropic: 40% -> 47%\nGoogle: 45%\nOpenAI: 5%\nOther: 3%",  # two numbers
+                "Anthropic: 40-50%\nGoogle: 35-45%\nOpenAI: 15-20%\nOther: 10%",  # ranges
+                "Anthropic: 47,5%\nGoogle: 45%\nOpenAI: 5%\nOther: 2,5%",  # decimal comma
+                "Anthropic: 100.5%\nGoogle: 0%\nOpenAI: 0%\nOther: 0%"):  # above 1
+        assert P(bad, opts) is None, bad
+    for bad in ("Anthropic: .01%\nGoogle: 99.99%", "Anthropic: .99\nGoogle: 0.01",  # no leading digit
+                "Anthropic: 100%\nGoogle: -1%", "Anthropic: 99.99%\nGoogle: 1 bp"):  # sign, units
+        assert P(bad, two) is None, bad
+    pct = P("Anthropic: 99.99\nGoogle: 0.01\nOpenAI: 0\nOther: 0", opts)  # one scale for the block
+    assert pct is not None and abs(pct[1].probability - 0.0001) < 1e-12
+    nums = ["3", "2", "1"]  # options named by numbers: 'Option_3' is not read as a position
+    assert P("Option_3: 0.2\nOption_2: 0.3\nOption_1: 0.5", nums) is None
+    assert [o.probability for o in P("3: 0.2\n2: 0.3\n1: 0.5", nums)] == [0.2, 0.3, 0.5]
+    labels = ["Option B", "Option A"]  # options named like labels: no positional reading
+    assert P("Option_B: 0.8\nOption_A: 0.2", labels) is None
+    assert [o.probability for o in P("Option B: 0.8\nOption A: 0.2", labels)] == [0.8, 0.2]
+    assert P("Yes: 0.5\nyes: 0.5", ["Yes", "yes"]) is None  # names that differ only in case
+
+    print("offline check passed: binary clip, prompts, 13-percentile numeric distribution, long tail, no secrets in comment settings, multiple choice lines")
 
 
 if __name__ == "__main__":

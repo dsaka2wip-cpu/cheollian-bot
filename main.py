@@ -106,12 +106,15 @@ def parse_final_option_lines(text: str, options: list[str]) -> list[PredictedOpt
     - no other line among the last 60 may read as an option line, and no two may look like list
       items, an option name or label first and then a single percent or decimal (an odds list, or
       the answer in another format); prose such as 'Anthropic 47%, Google 45%' does not count;
-    - percent or fraction is decided for the whole block, every value must be 0-1, and the sum
-      must be within the library's 0.99-1.01.
+    - '%' is on every line or on none, and without it the values are all fractions or all
+      percents (not 99.99 next to 0.01); every value must be 0-1 and the sum within 0.99-1.01.
     The prompt shows the format as 'Option_A: Probability_A' over the options "in this order", and
-    the forecaster writes those labels literally (all six runs on question 46827), so a label is a
-    position: Option_A is the first option (Option_1 also works). Labels are not read as positions
-    when an option's own name is a bare letter or number or looks like such a label.
+    the forecaster writes those labels literally, so a label is a position: Option_A is the first
+    option (Option_1 also works), as in the library's own PredictionExtractor. Labels are not read
+    as positions when an option's own name is a bare letter or number or looks like such a label.
+    Checked on the 21 answer texts of the six multiple choice questions run up to 2026-12-09: all 16
+    read by rule match the library's extractor; of the parser LLM's readings of those texts, 13
+    match, one had swapped Meta and xAI, and one had labelled options 'Other'.
     """
     wanted = {o.strip().casefold(): o for o in options}
     if len(wanted) != len(options):
@@ -144,7 +147,10 @@ def parse_final_option_lines(text: str, options: list[str]) -> list[PredictedOpt
     list_items = [line for line in map(str.casefold, rest) if listed.match(line) and len(number.findall(line)) == 1]
     if any(read(line) for line in rest) or len(list_items) >= 2:
         return None
-    percent = any(r[2] or r[1] > 1 for r in tail)
+    signs, values = {r[2] for r in tail}, [r[1] for r in tail]
+    if len(signs) > 1 or (signs == {False} and max(values) > 1 and any(0 < v < 1 for v in values)):
+        return None  # '%' on some lines only, or bare values both above and below 1: unclear scale
+    percent = signs == {True} or max(values) > 1
     probs = {key: value / 100 if percent else value for key, value, _ in tail}
     ordered = [probs[k] for k in wanted]  # question order, as the library sums them
     if any(not 0 <= v <= 1 for v in ordered) or not 0.99 <= sum(ordered) <= 1.01:
@@ -378,6 +384,7 @@ class ClaudeAgentBot(ForecastBot):
             predicted_option_list = PredictedOptionList(predicted_options=parsed) if parsed else None
         except ValueError:  # the library's own sum or normalisation checks: let the parser LLM read it
             predicted_option_list = None
+        read_by = "rule" if predicted_option_list else "the parser LLM"
         if predicted_option_list is None:
             predicted_option_list = await structure_output(
                 text_to_structure=reasoning,
@@ -391,6 +398,7 @@ class ClaudeAgentBot(ForecastBot):
             got = sorted(o.option_name for o in predicted_option_list.predicted_options)
             if got != sorted(question.options):
                 raise ValueError(f"parser returned options {got}, not the question's options")
+        logger.info(f"Multiple choice answer for URL {question.page_url} read by {read_by}")
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."

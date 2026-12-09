@@ -16,7 +16,9 @@ from typing import Any
 
 os.environ.setdefault("METACULUS_TOKEN", "offline-check")
 
-from forecasting_tools import BinaryQuestion, GeneralLlm, NumericDistribution, NumericQuestion, Percentile
+from forecasting_tools import (
+    BinaryQuestion, GeneralLlm, MultipleChoiceQuestion, NumericDistribution, NumericQuestion, Percentile,
+)
 from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
 
 from claude_agent_llm import ClaudeAgentLlm
@@ -47,11 +49,16 @@ class FakeParser(GeneralLlm):
 
     def __init__(self) -> None:
         super().__init__(model="anthropic/claude-haiku-5-5", allowed_tries=1)
+        self.mc_answer: list[tuple[str, float]] = []  # what it reads from a multiple choice text
+        self.mc_calls = 0
 
     async def _mockable_direct_call_to_model(self, prompt: Any) -> TextTokenCostResponse:
         text = str(prompt)
         if "BinaryPrediction" in text:
             data = json.dumps({"prediction_in_decimal": 0.995})
+        elif "PredictedOption" in text:
+            self.mc_calls += 1
+            data = json.dumps({"predicted_options": [{"option_name": n, "probability": p} for n, p in self.mc_answer]})
         else:
             data = json.dumps(
                 [{"percentile": p / 100, "value": v} for p, v in zip(PERCENTILES, NUMERIC_VALUES)]
@@ -209,10 +216,11 @@ async def main() -> None:
                 "Anthropic: 100.5%\nGoogle: 0%\nOpenAI: 0%\nOther: 0%"):  # above 1
         assert P(bad, opts) is None, bad
     for bad in ("Anthropic: .01%\nGoogle: 99.99%", "Anthropic: .99\nGoogle: 0.01",  # no leading digit
-                "Anthropic: 100%\nGoogle: -1%", "Anthropic: 99.99%\nGoogle: 1 bp"):  # sign, units
+                "Anthropic: 100%\nGoogle: -1%", "Anthropic: 99.99%\nGoogle: 1 bp",  # sign, units
+                "Anthropic: 99%\nGoogle: 0.01", "Anthropic: 99.99\nGoogle: 0.01"):  # unclear scale
         assert P(bad, two) is None, bad
-    pct = P("Anthropic: 99.99\nGoogle: 0.01\nOpenAI: 0\nOther: 0", opts)  # one scale for the block
-    assert pct is not None and abs(pct[1].probability - 0.0001) < 1e-12
+    pct = P("Anthropic: 97\nGoogle: 1\nOpenAI: 1\nOther: 1", opts)  # percents written without '%'
+    assert pct is not None and [o.probability for o in pct] == [0.97, 0.01, 0.01, 0.01]
     nums = ["3", "2", "1"]  # options named by numbers: 'Option_3' is not read as a position
     assert P("Option_3: 0.2\nOption_2: 0.3\nOption_1: 0.5", nums) is None
     assert [o.probability for o in P("3: 0.2\n2: 0.3\n1: 0.5", nums)] == [0.2, 0.3, 0.5]
@@ -220,6 +228,35 @@ async def main() -> None:
     assert P("Option_B: 0.8\nOption_A: 0.2", labels) is None
     assert [o.probability for o in P("Option B: 0.8\nOption A: 0.2", labels)] == [0.8, 0.2]
     assert P("Yes: 0.5\nyes: 0.5", ["Yes", "yes"]) is None  # names that differ only in case
+
+    # The same through the real caller. Options in 46827's order: xAI comes before Meta.
+    labs = ["Anthropic", "Google", "OpenAI", "xAI", "Meta", "Other"]
+    mc = MultipleChoiceQuestion(
+        question_text="Which lab will lead the board?", background_info="Background.",
+        resolution_criteria="Resolves to the leading lab.", fine_print="", id_of_post=3,
+        page_url="https://example.com/q/3", options=labs,
+    )
+    block = "Option_A: 0.40\nOption_B: 0.30\nOption_C: 0.10\nOption_D: 0.08\nOption_E: 0.07\nOption_F: 0.05"
+    bot, forecaster = make_bot("Rationale.\n\n" + block)
+    parser = bot.get_llm("parser", "llm")
+    research = await bot.run_research(mc)
+    got = (await bot._run_forecast_on_multiple_choice(mc, research)).prediction_value
+    assert abs({o.option_name: o.probability for o in got.predicted_options}["xAI"] - 0.08) < 1e-9, "Option_D is xAI"
+    assert parser.mc_calls == 0, "a clear block does not need the parser LLM"
+    assert f"in this order {labs}" in forecaster.prompts[0]
+    # Unclear text goes to the parser LLM; an answer with the wrong names fails only this run
+    bot, _ = make_bot("Rationale.\n\n1. Anthropic - 40%\n2. Google - 30%\n3. OpenAI - 10%\n4. xAI - 8%\n5. Meta - 7%\n6. Other - 5%")
+    parser = bot.get_llm("parser", "llm")
+    parser.mc_answer = list(zip(labs, [0.40, 0.30, 0.10, 0.08, 0.07, 0.05]))
+    got = (await bot._run_forecast_on_multiple_choice(mc, research)).prediction_value
+    assert parser.mc_calls > 0 and sorted(o.option_name for o in got.predicted_options) == sorted(labs)
+    parser.mc_answer = [("Anthropic", 0.40), ("Google", 0.30)] + [("Other", 0.075)] * 4  # as on 2026-12-09
+    try:
+        await bot._run_forecast_on_multiple_choice(mc, research)
+    except ValueError as e:
+        assert "not the question's options" in str(e), e
+    else:
+        raise AssertionError("a parser answer with the wrong option names must fail this run")
 
     print("offline check passed: binary clip, prompts, 13-percentile numeric distribution, long tail, no secrets in comment settings, multiple choice lines")
 
